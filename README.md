@@ -1,52 +1,61 @@
 # Teams Linux Native
 
-A native Linux control app for Microsoft Teams that uses the supported Teams web
+A native Linux Microsoft Teams app shell that uses the supported Teams web
 runtime without becoming another Electron wrapper.
 
 This is a new project separate from `teams-linux-pwa`. The older repo stays a
-small, stable launcher. This repo is the bigger app: native GTK control center,
-profile-aware Chromium runtime, Teams protocol handling, reversible HTTP/HTTPS
-link routing, font setup, and diagnostics.
+small, stable launcher. This repo is the bigger app: it auto-enables desktop
+integration, launches Teams directly, handles links, manages isolated profiles,
+sets up fonts, and keeps diagnostics/settings available when needed.
 
 ## What Makes It Different
 
-- Native GTK control center for launching, diagnosing, and repairing Teams.
+- The app menu opens Teams directly, not a settings window.
+- Native GTK settings/diagnostics window is available with `teams-linux-native settings`.
 - Uses your system Chromium-family browser as the Teams runtime instead of
   bundling Electron.
 - Dedicated Chromium profiles for `work`, `personal`, and `guest`.
 - Routes Teams protocol links: `msteams:`, `ms-teams:`, `web+msteams:`, `teams:`.
-- Optional HTTP/HTTPS routing catches Teams meeting links from email, browsers,
-  chat apps, and documents, then forwards non-Teams links back to your real
-  browser.
+- HTTP/HTTPS routing catches Teams meeting links from email, browsers, chat
+  apps, and documents, then forwards non-Teams links back to your real browser.
 - Installs Selawik so Teams' `Segoe UI` font stack renders correctly on Linux.
 
 ## Install
 
-Safe install, Teams protocol routing only:
+Install:
 
 ```bash
 ./install.sh
 ```
 
-Full install with Teams HTTP/HTTPS link routing:
+The default install enables Teams protocol routing, HTTP/HTTPS Teams link
+routing, fonts, desktop entries, and then the app launches Teams directly.
+
+Install without HTTP/HTTPS link routing:
 
 ```bash
-./install.sh --with-http-router
+./install.sh --no-http-router
 ```
 
 With Office-style font fallbacks on apt-based distros:
 
 ```bash
-./install.sh --with-http-router --with-apt-fonts
+./install.sh --with-apt-fonts
 ```
 
-Launch the native control center:
+Launch Teams:
 
 ```bash
 teams-linux-native
 ```
 
-Launch Teams directly:
+Open settings/diagnostics:
+
+```bash
+teams-linux-native settings
+```
+
+Launch a specific profile:
 
 ```bash
 teams-linux-native launch --profile work
@@ -60,14 +69,14 @@ Linux desktops do not provide a standard per-domain default-browser setting.
 To catch normal Teams meeting links like `https://teams.microsoft.com/...`, the
 app must become the default HTTP/HTTPS handler.
 
-When enabled, the router does this:
+The default install enables the router. It does this:
 
 1. Save your current default browser.
 2. Register itself as the HTTP/HTTPS handler.
 3. Send Teams links into the correct isolated Teams Chromium profile.
 4. Forward every non-Teams URL to the saved browser.
 
-Enable it after install:
+Re-enable it after install:
 
 ```bash
 teams-linux-native enable-router
@@ -108,8 +117,8 @@ The doctor command reports:
 ```
 
 The smoke test checks Python syntax, shell syntax, temp-home installation,
-desktop-file validity, URL classification, dry-run routing, and Chromium command
-generation.
+desktop-file validity, URL classification, bootstrap dry-runs, URL routing, and
+Chromium command generation.
 
 ## Research
 

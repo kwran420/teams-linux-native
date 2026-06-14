@@ -13,7 +13,7 @@ import urllib.parse
 
 APP_ID = "io.github.kwran420.TeamsLinuxNative"
 APP_NAME = "Teams Linux Native"
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 WINDOW_CLASS = "TeamsLinuxNative"
 
 MAIN_DESKTOP = f"{APP_ID}.desktop"
@@ -363,6 +363,14 @@ def cmd_launch(args: argparse.Namespace) -> int:
     return launch_teams(args.url, args.profile, args.dry_run)
 
 
+def cmd_run(args: argparse.Namespace) -> int:
+    if args.dry_run:
+        print("bootstrap: enable HTTP/HTTPS Teams link routing")
+    else:
+        enable_router(True)
+    return launch_teams(args.url, args.profile, args.dry_run)
+
+
 def cmd_route(args: argparse.Namespace) -> int:
     urls = args.urls or [None]
     exit_code = 0
@@ -456,7 +464,7 @@ def cmd_post_install(args: argparse.Namespace) -> int:
         if fallback:
             print(f"saved fallback browser: {fallback}")
     else:
-        print("HTTP/HTTPS router not enabled; run install.sh --with-http-router to enable it")
+        print("HTTP/HTTPS router not enabled")
     return 0
 
 
@@ -645,6 +653,15 @@ def build_parser() -> argparse.ArgumentParser:
     app_parser = subparsers.add_parser("app", help="open the native control center")
     app_parser.set_defaults(func=cmd_app)
 
+    settings_parser = subparsers.add_parser("settings", help="open the native control center")
+    settings_parser.set_defaults(func=cmd_app)
+
+    run_parser = subparsers.add_parser("run", help="enable required integration and launch Teams")
+    run_parser.add_argument("url", nargs="?")
+    run_parser.add_argument("--profile", choices=["work", "personal", "guest"])
+    run_parser.add_argument("--dry-run", action="store_true")
+    run_parser.set_defaults(func=cmd_run)
+
     launch_parser = subparsers.add_parser("launch", help="launch Teams")
     launch_parser.add_argument("url", nargs="?")
     launch_parser.add_argument("--profile", choices=["work", "personal", "guest"])
@@ -697,7 +714,7 @@ def main(argv: list[str]) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if not hasattr(args, "func"):
-        args = parser.parse_args(["app"])
+        args = parser.parse_args(["run"])
     return int(args.func(args))
 
 

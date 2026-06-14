@@ -24,6 +24,7 @@ test -x "$HOME/.local/bin/teams-linux-native"
 test -f "$main_desktop"
 test -f "$router_desktop"
 test -f "$XDG_DATA_HOME/icons/hicolor/scalable/apps/io.github.kwran420.TeamsLinuxNative.svg"
+grep -q '^Exec=.*teams-linux-native run --profile work$' "$main_desktop"
 
 if command -v desktop-file-validate >/dev/null 2>&1; then
   desktop-file-validate "$main_desktop"
@@ -34,6 +35,7 @@ fi
 "$repo_dir/bin/teams-linux-native" classify 'https://teams.live.com/v2/' | grep -q 'teams profile=personal'
 "$repo_dir/bin/teams-linux-native" classify 'https://example.com/' | grep -q 'external'
 "$repo_dir/bin/teams-linux-native" print-command --profile guest | grep -q -- '--user-data-dir=.*profiles/guest'
+"$repo_dir/bin/teams-linux-native" run --dry-run --profile work | grep -q '^bootstrap: enable HTTP/HTTPS Teams link routing'
 "$repo_dir/bin/teams-linux-native" route --dry-run 'https://teams.microsoft.com/l/meetup-join/test' | grep -q '^teams:work:'
 
 echo "smoke tests passed"

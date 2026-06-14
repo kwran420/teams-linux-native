@@ -16,7 +16,7 @@ icon_file="$icons_dir/$APP_ID.svg"
 
 install_fonts=1
 install_apt_fonts=0
-with_http_router=0
+with_http_router=1
 dry_run=0
 uninstall=0
 
@@ -26,13 +26,13 @@ Install $APP_NAME for the current user.
 
 Usage:
   ./install.sh
-  ./install.sh --with-http-router
+  ./install.sh --no-http-router
   ./install.sh --with-apt-fonts
   ./install.sh --no-fonts
   ./install.sh --dry-run
   ./install.sh --uninstall
 
---with-http-router makes this app the default HTTP/HTTPS handler so it can send
+The default install makes this app the default HTTP/HTTPS handler so it can send
 Teams links to Teams and forward non-Teams links to your saved real browser.
 USAGE
 }
@@ -57,15 +57,15 @@ main_desktop_contents() {
 Type=Application
 Version=1.5
 Name=Teams Linux Native
-GenericName=Microsoft Teams Linux Control Center
-Comment=Open the native Linux control center for Microsoft Teams
-Exec=$launcher_file app
+GenericName=Microsoft Teams for Linux
+Comment=Run Microsoft Teams with native Linux integration
+Exec=$launcher_file run --profile work
 Icon=$APP_ID
 Terminal=false
 Categories=Network;InstantMessaging;VideoConference;
 StartupNotify=true
 StartupWMClass=TeamsLinuxNative
-Actions=OpenWork;OpenPersonal;OpenGuest;Doctor;EnableRouter;DisableRouter;
+Actions=OpenWork;OpenPersonal;OpenGuest;Settings;Doctor;EnableRouter;DisableRouter;
 
 [Desktop Action OpenWork]
 Name=Open Work Teams
@@ -78,6 +78,10 @@ Exec=$launcher_file launch --profile personal
 [Desktop Action OpenGuest]
 Name=Open Guest Teams
 Exec=$launcher_file launch --profile guest
+
+[Desktop Action Settings]
+Name=Settings and Diagnostics
+Exec=$launcher_file settings
 
 [Desktop Action Doctor]
 Name=Run Doctor
@@ -174,7 +178,7 @@ install_app() {
   fi
 
   log "installed launcher: $launcher_file"
-  log "installed control center: $main_desktop"
+  log "installed app entry: $main_desktop"
   log "installed link router: $router_desktop"
   log "installed icon: $icon_file"
 }
@@ -205,6 +209,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --with-http-router)
       with_http_router=1
+      shift
+      ;;
+    --no-http-router)
+      with_http_router=0
       shift
       ;;
     --with-apt-fonts)

@@ -3,14 +3,15 @@
 ## Goal
 
 Build a solid Linux desktop app around the official Teams web client without
-cloning Teams, reverse-engineering private Microsoft APIs, or shipping an
-Electron wrapper.
+opening a settings window first, cloning Teams, reverse-engineering private
+Microsoft APIs, or shipping an Electron wrapper.
 
 ## Architecture
 
 Teams Linux Native has three parts:
 
-- A native GTK control center.
+- A default run path that bootstraps desktop integration and launches Teams.
+- A native GTK settings/diagnostics center.
 - A Chromium runtime launcher using isolated user data directories.
 - A URL router that can own Teams protocol links and, optionally, HTTP/HTTPS.
 
@@ -38,8 +39,9 @@ scheme, not domain, so a Linux app cannot register only for
 `https://teams.microsoft.com` and ignore all other HTTPS links.
 
 The router solves this by becoming the default HTTP/HTTPS handler, classifying
-incoming URLs, and forwarding non-Teams URLs to the saved real browser. This is
-why the installer keeps HTTP/HTTPS routing behind `--with-http-router`.
+incoming URLs, and forwarding non-Teams URLs to the saved real browser. The
+installer enables this by default because link handling is core app behavior,
+not an advanced setting.
 
 ## Profiles
 
