@@ -1,0 +1,705 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import urllib.parse
+
+APP_ID = "io.github.kwran420.TeamsLinuxNative"
+APP_NAME = "Teams Linux Native"
+VERSION = "0.1.0"
+WINDOW_CLASS = "TeamsLinuxNative"
+
+MAIN_DESKTOP = f"{APP_ID}.desktop"
+ROUTER_DESKTOP = f"{APP_ID}.Router.desktop"
+
+DEFAULT_WORK_URL = "https://teams.cloud.microsoft/?clientType=pwa"
+LEGACY_WORK_URL = "https://teams.microsoft.com/v2/?clientType=pwa"
+PERSONAL_URL = "https://teams.live.com/v2/?clientType=pwa"
+
+TEAMS_SCHEMES = {"msteams", "ms-teams", "web+msteams", "teams"}
+HTTP_SCHEMES = {"http", "https"}
+ROUTABLE_SCHEMES = sorted(TEAMS_SCHEMES | HTTP_SCHEMES)
+TEAMS_HOSTS = {
+    "teams.cloud.microsoft",
+    "teams.microsoft.com",
+    "teams.live.com",
+}
+
+BROWSER_COMMANDS = [
+    "microsoft-edge-stable",
+    "microsoft-edge",
+    "google-chrome-stable",
+    "google-chrome",
+    "chrome",
+    "chromium",
+    "chromium-browser",
+    "brave-browser",
+    "vivaldi",
+]
+
+BROWSER_DESKTOPS = [
+    "google-chrome.desktop",
+    "com.google.Chrome.desktop",
+    "chromium-browser.desktop",
+    "chromium_chromium.desktop",
+    "firefox.desktop",
+    "microsoft-edge.desktop",
+    "microsoft-edge-stable.desktop",
+    "brave-browser.desktop",
+    "vivaldi-stable.desktop",
+]
+
+
+def xdg_config_home() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+
+
+def xdg_cache_home() -> Path:
+    return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+
+
+def xdg_state_home() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+
+
+def xdg_data_home() -> Path:
+    return Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+
+
+def config_dir() -> Path:
+    return Path(os.environ.get("TEAMS_NATIVE_CONFIG_DIR", xdg_config_home() / "teams-linux-native"))
+
+
+def cache_dir() -> Path:
+    return Path(os.environ.get("TEAMS_NATIVE_CACHE_DIR", xdg_cache_home() / "teams-linux-native"))
+
+
+def state_dir() -> Path:
+    return Path(os.environ.get("TEAMS_NATIVE_STATE_DIR", xdg_state_home() / "teams-linux-native"))
+
+
+def config_file() -> Path:
+    return config_dir() / "config.json"
+
+
+def default_config() -> dict:
+    return {
+        "fallback_web_browser": "",
+        "previous_handlers": {},
+        "default_profile": "work",
+    }
+
+
+def read_config() -> dict:
+    path = config_file()
+    if not path.exists():
+        return default_config()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return default_config()
+    merged = default_config()
+    merged.update(data)
+    if not isinstance(merged.get("previous_handlers"), dict):
+        merged["previous_handlers"] = {}
+    return merged
+
+
+def write_config(data: dict) -> None:
+    config_dir().mkdir(parents=True, exist_ok=True)
+    config_file().write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def profile_dir(profile: str) -> Path:
+    safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "-" for ch in profile.strip())
+    if not safe:
+        safe = "work"
+    return config_dir() / "profiles" / safe
+
+
+def command_exists(command: str) -> bool:
+    return shutil.which(command) is not None
+
+
+def run_capture(command: list[str]) -> str:
+    try:
+        completed = subprocess.run(command, check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return ""
+    return completed.stdout.strip()
+
+
+def xdg_handler(scheme: str) -> str:
+    if not command_exists("xdg-mime"):
+        return ""
+    return run_capture(["xdg-mime", "query", "default", f"x-scheme-handler/{scheme}"])
+
+
+def xdg_set_handler(scheme: str, desktop: str) -> None:
+    if command_exists("xdg-mime"):
+        subprocess.run(["xdg-mime", "default", desktop, f"x-scheme-handler/{scheme}"], check=False)
+
+
+def xdg_default_browser() -> str:
+    if not command_exists("xdg-settings"):
+        return ""
+    return run_capture(["xdg-settings", "get", "default-web-browser"])
+
+
+def xdg_set_default_browser(desktop: str) -> None:
+    if command_exists("xdg-settings"):
+        subprocess.run(["xdg-settings", "set", "default-web-browser", desktop], check=False)
+
+
+def is_our_desktop(desktop: str) -> bool:
+    return desktop in {MAIN_DESKTOP, ROUTER_DESKTOP}
+
+
+def data_dirs() -> list[Path]:
+    dirs = [xdg_data_home()]
+    for raw in os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":"):
+        if raw:
+            dirs.append(Path(raw))
+    return dirs
+
+
+def find_desktop_file(desktop_id: str) -> Path | None:
+    candidate = Path(desktop_id)
+    if candidate.is_absolute() and candidate.exists():
+        return candidate
+    for base in data_dirs():
+        path = base / "applications" / desktop_id
+        if path.exists():
+            return path
+    return None
+
+
+def read_desktop_exec(path: Path) -> str:
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("Exec="):
+                return line.split("=", 1)[1].strip()
+    except OSError:
+        return ""
+    return ""
+
+
+def desktop_exec_to_command(exec_line: str, url: str) -> list[str]:
+    tokens = shlex.split(exec_line)
+    result: list[str] = []
+    used_url = False
+    skip_codes = {"%i", "%c", "%k"}
+
+    for token in tokens:
+        if token in skip_codes:
+            continue
+        if "%u" in token or "%U" in token:
+            token = token.replace("%u", url).replace("%U", url)
+            used_url = True
+        token = token.replace("%f", "").replace("%F", "")
+        token = token.replace("%%", "%")
+        if token:
+            result.append(token)
+
+    if not used_url:
+        result.append(url)
+    return result
+
+
+def find_fallback_desktop(config: dict) -> str:
+    saved = str(config.get("fallback_web_browser", "")).strip()
+    if saved and not is_our_desktop(saved) and find_desktop_file(saved):
+        return saved
+
+    current = xdg_default_browser()
+    if current and not is_our_desktop(current) and find_desktop_file(current):
+        return current
+
+    for desktop in BROWSER_DESKTOPS:
+        if find_desktop_file(desktop):
+            return desktop
+    return ""
+
+
+def forward_external_url(url: str, dry_run: bool = False) -> int:
+    config = read_config()
+    desktop = find_fallback_desktop(config)
+    if desktop:
+        path = find_desktop_file(desktop)
+        exec_line = read_desktop_exec(path) if path else ""
+        if exec_line:
+            command = desktop_exec_to_command(exec_line, url)
+            if dry_run:
+                print("forward:", shlex.join(command))
+                return 0
+            subprocess.Popen(command)
+            return 0
+
+    browser = find_browser()
+    command = [browser, url]
+    if dry_run:
+        print("forward:", shlex.join(command))
+        return 0
+    subprocess.Popen(command)
+    return 0
+
+
+def find_browser() -> str:
+    requested = os.environ.get("TEAMS_NATIVE_BROWSER", "").strip()
+    if requested:
+        if Path(requested).is_file() and os.access(requested, os.X_OK):
+            return requested
+        found = shutil.which(requested)
+        if found:
+            return found
+        raise SystemExit(f"error: TEAMS_NATIVE_BROWSER is not executable: {requested}")
+
+    for command in BROWSER_COMMANDS:
+        found = shutil.which(command)
+        if found:
+            return found
+    raise SystemExit("error: no Chromium-family browser found")
+
+
+def browser_version(browser: str) -> str:
+    try:
+        completed = subprocess.run([browser, "--version"], check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return ""
+    return completed.stdout.strip().splitlines()[0] if completed.stdout.strip() else ""
+
+
+def parsed_host(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname or ""
+    return host.lower()
+
+
+def is_teams_url(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    if scheme in TEAMS_SCHEMES:
+        return True
+    if scheme not in HTTP_SCHEMES:
+        return False
+    host = parsed_host(url)
+    return host in TEAMS_HOSTS or host.endswith(".teams.microsoft.com")
+
+
+def route_profile_for_url(url: str, explicit_profile: str | None = None) -> str:
+    if explicit_profile:
+        return explicit_profile
+    host = parsed_host(url)
+    if host == "teams.live.com":
+        return "personal"
+    return str(read_config().get("default_profile") or "work")
+
+
+def default_url_for_profile(profile: str) -> str:
+    if profile == "personal":
+        return PERSONAL_URL
+    return DEFAULT_WORK_URL
+
+
+def teams_target(url: str | None, profile: str) -> str:
+    if not url:
+        return default_url_for_profile(profile)
+
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() in TEAMS_SCHEMES:
+        encoded = urllib.parse.quote(url, safe="")
+        return f"{default_url_for_profile(profile)}#deepLink={encoded}"
+    return url
+
+
+def build_chromium_command(target: str, profile: str) -> list[str]:
+    profile_path = profile_dir(profile)
+    profile_path.mkdir(parents=True, exist_ok=True)
+    cache_dir().mkdir(parents=True, exist_ok=True)
+    state_dir().mkdir(parents=True, exist_ok=True)
+
+    command = [
+        find_browser(),
+        f"--user-data-dir={profile_path}",
+        "--profile-directory=Default",
+        f"--app={target}",
+        f"--class={WINDOW_CLASS}",
+        f"--name={WINDOW_CLASS}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--enable-features=WebRTCPipeWireCapturer",
+    ]
+
+    if os.environ.get("TEAMS_NATIVE_USE_WAYLAND") == "1":
+        command.append("--ozone-platform=wayland")
+    elif os.environ.get("TEAMS_NATIVE_OZONE_AUTO") == "1":
+        command.append("--ozone-platform-hint=auto")
+
+    extra = os.environ.get("TEAMS_NATIVE_EXTRA_FLAGS", "").strip()
+    if extra:
+        command.extend(shlex.split(extra))
+    return command
+
+
+def launch_teams(url: str | None, profile: str | None = None, dry_run: bool = False) -> int:
+    selected_profile = route_profile_for_url(url or "", profile)
+    target = teams_target(url, selected_profile)
+    command = build_chromium_command(target, selected_profile)
+    if dry_run:
+        print(f"teams:{selected_profile}:", shlex.join(command))
+        return 0
+    subprocess.Popen(command)
+    return 0
+
+
+def cmd_launch(args: argparse.Namespace) -> int:
+    return launch_teams(args.url, args.profile, args.dry_run)
+
+
+def cmd_route(args: argparse.Namespace) -> int:
+    urls = args.urls or [None]
+    exit_code = 0
+    for url in urls:
+        if url is None or is_teams_url(url):
+            exit_code |= launch_teams(url, args.profile, args.dry_run)
+        else:
+            exit_code |= forward_external_url(url, args.dry_run)
+    return exit_code
+
+
+def cmd_classify(args: argparse.Namespace) -> int:
+    for url in args.urls:
+        if is_teams_url(url):
+            profile = route_profile_for_url(url, args.profile)
+            print(f"teams profile={profile} target={teams_target(url, profile)}")
+        else:
+            print(f"external fallback={find_fallback_desktop(read_config()) or '<browser>'} url={url}")
+    return 0
+
+
+def capture_previous_handlers(config: dict, include_http: bool) -> dict:
+    previous = dict(config.get("previous_handlers", {}))
+    schemes = set(TEAMS_SCHEMES)
+    if include_http:
+        schemes |= HTTP_SCHEMES
+    for scheme in sorted(schemes):
+        current = xdg_handler(scheme)
+        if current and not is_our_desktop(current):
+            previous.setdefault(scheme, current)
+
+    current_default = xdg_default_browser()
+    if include_http and current_default and not is_our_desktop(current_default):
+        previous.setdefault("default-web-browser", current_default)
+        config["fallback_web_browser"] = current_default
+    elif not config.get("fallback_web_browser"):
+        fallback = find_fallback_desktop(config)
+        if fallback and not is_our_desktop(fallback):
+            config["fallback_web_browser"] = fallback
+
+    config["previous_handlers"] = previous
+    return config
+
+
+def enable_router(include_http: bool) -> None:
+    config = capture_previous_handlers(read_config(), include_http)
+    write_config(config)
+
+    for scheme in sorted(TEAMS_SCHEMES):
+        xdg_set_handler(scheme, ROUTER_DESKTOP)
+
+    if include_http:
+        xdg_set_handler("http", ROUTER_DESKTOP)
+        xdg_set_handler("https", ROUTER_DESKTOP)
+        xdg_set_default_browser(ROUTER_DESKTOP)
+
+
+def restore_handler(scheme: str, fallback: str) -> None:
+    if fallback:
+        xdg_set_handler(scheme, fallback)
+
+
+def disable_http_router() -> None:
+    config = read_config()
+    previous = config.get("previous_handlers", {})
+    fallback = str(config.get("fallback_web_browser") or previous.get("default-web-browser") or "")
+    for scheme in sorted(HTTP_SCHEMES):
+        if xdg_handler(scheme) == ROUTER_DESKTOP:
+            restore_handler(scheme, str(previous.get(scheme) or fallback))
+    if xdg_default_browser() == ROUTER_DESKTOP and fallback:
+        xdg_set_default_browser(fallback)
+
+
+def restore_all_handlers() -> None:
+    config = read_config()
+    previous = config.get("previous_handlers", {})
+    fallback = str(config.get("fallback_web_browser") or previous.get("default-web-browser") or "")
+    for scheme in ROUTABLE_SCHEMES:
+        if xdg_handler(scheme) == ROUTER_DESKTOP:
+            restore_handler(scheme, str(previous.get(scheme) or (fallback if scheme in HTTP_SCHEMES else "")))
+    if xdg_default_browser() == ROUTER_DESKTOP and fallback:
+        xdg_set_default_browser(fallback)
+
+
+def cmd_post_install(args: argparse.Namespace) -> int:
+    enable_router(args.with_http_router)
+    print("registered Teams protocol router")
+    if args.with_http_router:
+        print("enabled HTTP/HTTPS Teams link router")
+        fallback = read_config().get("fallback_web_browser") or ""
+        if fallback:
+            print(f"saved fallback browser: {fallback}")
+    else:
+        print("HTTP/HTTPS router not enabled; run install.sh --with-http-router to enable it")
+    return 0
+
+
+def cmd_enable_router(args: argparse.Namespace) -> int:
+    enable_router(True)
+    print("enabled HTTP/HTTPS Teams link router")
+    fallback = read_config().get("fallback_web_browser") or ""
+    if fallback:
+        print(f"fallback browser: {fallback}")
+    return 0
+
+
+def cmd_disable_router(_args: argparse.Namespace) -> int:
+    disable_http_router()
+    print("disabled HTTP/HTTPS Teams link router")
+    return 0
+
+
+def cmd_pre_uninstall(_args: argparse.Namespace) -> int:
+    restore_all_handlers()
+    print("restored previous URL handlers where possible")
+    return 0
+
+
+def font_match(name: str) -> str:
+    if not command_exists("fc-match"):
+        return "fc-match missing"
+    return run_capture(["fc-match", name])
+
+
+def url_ok(url: str) -> bool:
+    if not command_exists("curl"):
+        return True
+    ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
+    completed = subprocess.run(
+        ["curl", "-fsSL", "--max-time", "20", "-A", ua, url],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    return completed.returncode == 0 and b'rel="manifest"' in completed.stdout
+
+
+def cmd_doctor(_args: argparse.Namespace) -> int:
+    browser = find_browser()
+    config = read_config()
+    print(f"{APP_NAME} {VERSION}")
+    print(f"browser: {browser}")
+    version = browser_version(browser)
+    if version:
+        print(f"browser_version: {version}")
+    print(f"default_profile: {config.get('default_profile')}")
+    print(f"work_profile: {profile_dir('work')}")
+    print(f"personal_profile: {profile_dir('personal')}")
+    print(f"guest_profile: {profile_dir('guest')}")
+    print(f"default_web_browser: {xdg_default_browser() or '<unknown>'}")
+    print(f"fallback_web_browser: {find_fallback_desktop(config) or '<none>'}")
+    for scheme in ROUTABLE_SCHEMES:
+        print(f"handler_{scheme}: {xdg_handler(scheme) or '<none>'}")
+    print(f"font_segoe_ui: {font_match('Segoe UI')}")
+    print(f"font_calibri: {font_match('Calibri')}")
+    print(f"session: {os.environ.get('XDG_SESSION_TYPE', 'unknown')}")
+    print(f"desktop: {os.environ.get('XDG_CURRENT_DESKTOP', 'unknown')}")
+    for url in (DEFAULT_WORK_URL, LEGACY_WORK_URL, PERSONAL_URL):
+        print(f"url_{'ok' if url_ok(url) else 'failed'}: {url}")
+    return 0
+
+
+def safe_remove(path: Path) -> None:
+    allowed_roots = [
+        config_dir() / "profiles",
+        cache_dir(),
+        state_dir(),
+    ]
+    resolved = path.resolve()
+    for root in allowed_roots:
+        try:
+            resolved.relative_to(root.resolve())
+        except ValueError:
+            continue
+        if path.exists():
+            shutil.rmtree(path)
+        return
+    raise SystemExit(f"error: refusing to remove unexpected path: {path}")
+
+
+def cmd_reset_profile(args: argparse.Namespace) -> int:
+    path = profile_dir(args.profile)
+    safe_remove(path)
+    print(f"removed profile: {path}")
+    return 0
+
+
+def cmd_print_command(args: argparse.Namespace) -> int:
+    profile = route_profile_for_url(args.url or "", args.profile)
+    print(shlex.join(build_chromium_command(teams_target(args.url, profile), profile)))
+    return 0
+
+
+def have_display() -> bool:
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def cmd_app(_args: argparse.Namespace) -> int:
+    if not have_display():
+        return cmd_doctor(_args)
+
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+
+    class ControlCenter(Gtk.Window):
+        def __init__(self) -> None:
+            super().__init__(title=APP_NAME)
+            self.set_default_size(720, 520)
+            self.set_border_width(18)
+
+            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            self.add(root)
+
+            title = Gtk.Label()
+            title.set_markup(f"<span size='x-large' weight='bold'>{APP_NAME}</span>")
+            title.set_xalign(0)
+            root.pack_start(title, False, False, 0)
+
+            subtitle = Gtk.Label(label="Native Linux control center for the official Microsoft Teams web runtime.")
+            subtitle.set_xalign(0)
+            root.pack_start(subtitle, False, False, 0)
+
+            grid = Gtk.Grid(column_spacing=8, row_spacing=8)
+            root.pack_start(grid, False, False, 0)
+
+            buttons = [
+                ("Open Work", ["launch", "--profile", "work"]),
+                ("Open Personal", ["launch", "--profile", "personal"]),
+                ("Open Guest", ["launch", "--profile", "guest"]),
+                ("Enable Link Routing", ["enable-router"]),
+                ("Disable Link Routing", ["disable-router"]),
+                ("Reset Guest Profile", ["reset-profile", "guest"]),
+            ]
+            for index, (label, command) in enumerate(buttons):
+                button = Gtk.Button(label=label)
+                button.connect("clicked", self.run_command, command)
+                grid.attach(button, index % 3, index // 3, 1, 1)
+
+            doctor_button = Gtk.Button(label="Run Doctor")
+            doctor_button.connect("clicked", self.run_doctor)
+            root.pack_start(doctor_button, False, False, 0)
+
+            scroller = Gtk.ScrolledWindow()
+            scroller.set_hexpand(True)
+            scroller.set_vexpand(True)
+            root.pack_start(scroller, True, True, 0)
+
+            self.output = Gtk.TextView()
+            self.output.set_editable(False)
+            self.output.set_monospace(True)
+            scroller.add(self.output)
+
+            self.run_doctor()
+
+        def set_output(self, text: str) -> None:
+            self.output.get_buffer().set_text(text)
+
+        def run_command(self, _button: object, command: list[str]) -> None:
+            completed = subprocess.run([sys.argv[0], *command], check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.set_output(completed.stdout)
+
+        def run_doctor(self, _button: object | None = None) -> None:
+            completed = subprocess.run([sys.argv[0], "doctor"], check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.set_output(completed.stdout)
+
+    window = ControlCenter()
+    window.connect("destroy", Gtk.main_quit)
+    window.show_all()
+    Gtk.main()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="teams-linux-native", description=APP_NAME)
+    parser.add_argument("--version", action="version", version=VERSION)
+    subparsers = parser.add_subparsers(dest="command")
+
+    app_parser = subparsers.add_parser("app", help="open the native control center")
+    app_parser.set_defaults(func=cmd_app)
+
+    launch_parser = subparsers.add_parser("launch", help="launch Teams")
+    launch_parser.add_argument("url", nargs="?")
+    launch_parser.add_argument("--profile", choices=["work", "personal", "guest"])
+    launch_parser.add_argument("--dry-run", action="store_true")
+    launch_parser.set_defaults(func=cmd_launch)
+
+    route_parser = subparsers.add_parser("route", help="route Teams links and forward external links")
+    route_parser.add_argument("urls", nargs="*")
+    route_parser.add_argument("--profile", choices=["work", "personal", "guest"])
+    route_parser.add_argument("--dry-run", action="store_true")
+    route_parser.set_defaults(func=cmd_route)
+
+    classify_parser = subparsers.add_parser("classify", help="classify URLs without opening them")
+    classify_parser.add_argument("urls", nargs="+")
+    classify_parser.add_argument("--profile", choices=["work", "personal", "guest"])
+    classify_parser.set_defaults(func=cmd_classify)
+
+    print_parser = subparsers.add_parser("print-command", help="print the Chromium command")
+    print_parser.add_argument("url", nargs="?")
+    print_parser.add_argument("--profile", choices=["work", "personal", "guest"])
+    print_parser.set_defaults(func=cmd_print_command)
+
+    post_parser = subparsers.add_parser("post-install", help=argparse.SUPPRESS)
+    post_parser.add_argument("--with-http-router", action="store_true")
+    post_parser.set_defaults(func=cmd_post_install)
+
+    enable_parser = subparsers.add_parser("enable-router", help="enable HTTP/HTTPS Teams link routing")
+    enable_parser.set_defaults(func=cmd_enable_router)
+
+    disable_parser = subparsers.add_parser("disable-router", help="disable HTTP/HTTPS Teams link routing")
+    disable_parser.set_defaults(func=cmd_disable_router)
+
+    pre_uninstall_parser = subparsers.add_parser("pre-uninstall", help=argparse.SUPPRESS)
+    pre_uninstall_parser.set_defaults(func=cmd_pre_uninstall)
+
+    doctor_parser = subparsers.add_parser("doctor", help="check local setup")
+    doctor_parser.set_defaults(func=cmd_doctor)
+
+    status_parser = subparsers.add_parser("status", help="alias for doctor")
+    status_parser.set_defaults(func=cmd_doctor)
+
+    reset_parser = subparsers.add_parser("reset-profile", help="remove a Teams Chromium profile")
+    reset_parser.add_argument("profile", choices=["work", "personal", "guest"])
+    reset_parser.set_defaults(func=cmd_reset_profile)
+
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not hasattr(args, "func"):
+        args = parser.parse_args(["app"])
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
